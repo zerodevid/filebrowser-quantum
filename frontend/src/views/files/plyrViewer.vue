@@ -172,7 +172,7 @@
         placement="top"
         :scale="videoZoomScale"
         :max-scale="videoZoomMax"
-        :visible="videoZoomBarVisible || videoZoomScale > 1"
+        :visible="videoZoomBarVisible || videoZoomScale > 1 || videoControlsShown"
         @zoom-in="videoZoomCtl && videoZoomCtl.zoomIn()"
         @zoom-out="videoZoomCtl && videoZoomCtl.zoomOut()"
         @reset="videoZoomCtl && videoZoomCtl.reset()"
@@ -348,6 +348,7 @@ export default {
       videoZoomMax: 8,
       videoZoomBarVisible: false,
       videoZoomBarTimer: null,
+      videoControlsShown: false,
       // Toast
       toastVisible: false,
       toastTimeout: null,
@@ -2125,6 +2126,10 @@ export default {
           else this.player.play();
         },
       });
+      // Follow Plyr's own controls so the zoom bar also appears on touch screens.
+      this.videoControlsShown = true;
+      this.player?.on('controlsshown', () => { this.videoControlsShown = true; });
+      this.player?.on('controlshidden', () => { this.videoControlsShown = false; });
       this.videoZoomReady = true;
     },
     teardownVideoZoom() {

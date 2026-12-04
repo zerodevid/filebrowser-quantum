@@ -39,7 +39,7 @@
       :scale="scale"
       :min-scale="minScale"
       :max-scale="maxScale"
-      :visible="zoomBarVisible || scale > 1"
+      :visible="zoomBarVisible || scale > 1 || navigationChromeShown"
       :can-rotate="true"
       :show-actual="true"
       :can-fullscreen="fullscreenSupported"
@@ -177,6 +177,10 @@ export default {
     },
     navigationGestureAllowed() {
       return state.navigation.enabled && getters.currentPrompt() === null;
+    },
+    /** On touch screens a tap shows the nav arrows + filmstrip; show the zoom bar with them. */
+    navigationChromeShown() {
+      return !!state.navigation.show;
     },
     fullscreenSupported() {
       return typeof document !== "undefined" && !!document.fullscreenEnabled;
