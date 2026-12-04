@@ -32,6 +32,6 @@ esac
 echo "==> upload"
 rsync -az --delete "$ROOT/zeroserver/out/" "$HOST:$DIR/build/"
 echo "==> image"
-ssh "$HOST" "cd $DIR && (docker image inspect filebrowser-quantum:custom >/dev/null 2>&1 && docker tag filebrowser-quantum:custom filebrowser-quantum:previous || true) && docker build -q -t filebrowser-quantum:custom build && docker image prune -f >/dev/null"
+ssh "$HOST" "cd $DIR && (docker image inspect filebrowser-quantum:custom >/dev/null 2>&1 && docker tag filebrowser-quantum:custom filebrowser-quantum:previous || true) && docker build -q -t filebrowser-quantum:custom build && docker image prune -f >/dev/null && docker builder prune -f >/dev/null"
 switch_image filebrowser-quantum:custom
 health
