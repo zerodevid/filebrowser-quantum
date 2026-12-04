@@ -1153,6 +1153,11 @@ export const mutations = {
     }
     emitStateChanged();
   },
+  /** Listing sorted the way previous/next navigation walks it. */
+  sortNavigationItems: (listing: Partial<FileListItem>[]) => {
+    const sorting = getters.navigationSorting();
+    return getSortedNavigationItems(listing, sorting.by, sorting.asc);
+  },
   setupNavigation: ({ listing, currentItem, directoryPath }: { listing: unknown; currentItem: Partial<FileListItem>; directoryPath: string }) => {
     // Cancel any pending auto-hide from a previous setupNavigation; the raw
     // setTimeout used to leak and could fire setNavigationShow(false) right

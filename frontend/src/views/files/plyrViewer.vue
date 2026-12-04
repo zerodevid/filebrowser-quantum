@@ -130,6 +130,7 @@
       ref="videoPlayerContainer"
       class="video-player-container"
       :class="{ 'no-captions': !hasSubtitles }"
+      @mousemove="pokeVideoZoomBar"
     >
       <div class="plyr-video-container" ref="plyrVideoContainer">
         <video
@@ -166,6 +167,16 @@
       >
         <i :key="skipFeedbackKey" class="material-symbols video-skip-feedback-layer__icon">{{ skipFeedbackIcon }}</i>
       </div>
+      <ZoomBar
+        v-if="videoZoomReady"
+        placement="top"
+        :scale="videoZoomScale"
+        :max-scale="videoZoomMax"
+        :visible="videoZoomBarVisible || videoZoomScale > 1"
+        @zoom-in="videoZoomCtl && videoZoomCtl.zoomIn()"
+        @zoom-out="videoZoomCtl && videoZoomCtl.zoomOut()"
+        @reset="videoZoomCtl && videoZoomCtl.reset()"
+      />
     </div>
 
     <!-- Right detection zone – always for video/mobile audio queue button & desktop panel toggle -->
@@ -276,6 +287,8 @@ import {
 } from '@/utils/playbackQuery';
 import { isInLeftNavTapZone, isInRightNavTapZone } from '@/utils/navigationEdgeZones.js';
 import { zoneFromClientX } from '@/plyr/gestureZones.js';
+import { createVideoZoom } from '@/plyr/videoZoom.js';
+import ZoomBar from '@/components/files/ZoomBar.vue';
 import { ownsMediaSession as ownsMediaSessionSlot } from '@/utils/mediaSessionOwnership';
 
 const PLYR_CAPTION_SIZE_IDS = ['small', 'medium', 'large', 'xlarge'];
@@ -294,6 +307,7 @@ export default {
     AudioPanel,
     LoadingSpinner,
     FloatingActionButton,
+    ZoomBar,
   },
   props: {
     previewType: {
@@ -328,6 +342,12 @@ export default {
   emits: ['play', 'navigate-previous', 'navigate-next', 'close-preview'],
   data() {
     return {
+      // Video pan/zoom (controller itself is kept off the reactive state)
+      videoZoomReady: false,
+      videoZoomScale: 1,
+      videoZoomMax: 8,
+      videoZoomBarVisible: false,
+      videoZoomBarTimer: null,
       // Toast
       toastVisible: false,
       toastTimeout: null,
@@ -1064,6 +1084,7 @@ export default {
           this.nativePlayerPlay = null;
         }
         this.teardownVideoSwipeGestures();
+        this.teardownVideoZoom();
         this.teardownDoubleTapSeek();
         this.clearRewindForwardFeedback();
         this.cleanupAudioVisualizer();
@@ -1253,6 +1274,16 @@ export default {
       const key = event.key.toLowerCase();
       const target = event.target;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      // Video zoom: + / - and z to reset ('0'-'9' are Plyr's seek keys)
+      if (this.videoZoomCtl && (key === '+' || key === '=' || key === '-' || key === '_' || key === 'z')) {
+        event.stopPropagation();
+        event.preventDefault();
+        if (key === '+' || key === '=') this.videoZoomCtl.zoomIn();
+        else if (key === '-' || key === '_') this.videoZoomCtl.zoomOut();
+        else this.videoZoomCtl.reset();
+        this.pokeVideoZoomBar();
         return;
       }
       // Handle 'P' and 'L' keys for loop and change playback
@@ -2026,6 +2057,7 @@ export default {
       if (this.previewType === 'video' || this.previewType === 'audio') {
         this.setupDoubleTapSeek();
         this.setupVideoSwipeGestures();
+        this.setupVideoZoom();
         this.setupRewindForwardFeedback();
       }
       if (this.previewType === 'video') {
@@ -2067,6 +2099,50 @@ export default {
         '.audio-side-panel .clear-queue-btn, ' +
         '.lyrics-mobile .lyric-line'
       );
+    },
+    setupVideoZoom() {
+      this.teardownVideoZoom();
+      if (this.previewType !== 'video') return;
+      const surface = this.getPlyrGestureSurface();
+      const video = this.$refs.videoElement;
+      if (!surface || !video) return;
+      this.videoZoomCtl = createVideoZoom({
+        surface,
+        video,
+        maxScale: this.videoZoomMax,
+        isControlTarget: (el) => this.isPlyrControlOrMenuTarget(el) || !!el?.closest?.('.zoom-bar'),
+        onChange: (view) => {
+          this.videoZoomScale = view.scale;
+        },
+        onGestureStart: () => {
+          this.clearLongPressTimer();
+          this.longPressPending = false;
+          this.resetVideoEdgeGestureImmediate();
+        },
+        onTap: () => {
+          if (!this.player) return;
+          if (this.player.playing) this.player.pause();
+          else this.player.play();
+        },
+      });
+      this.videoZoomReady = true;
+    },
+    teardownVideoZoom() {
+      if (this.videoZoomCtl) {
+        this.videoZoomCtl.destroy();
+        this.videoZoomCtl = null;
+      }
+      clearTimeout(this.videoZoomBarTimer);
+      this.videoZoomReady = false;
+      this.videoZoomScale = 1;
+    },
+    pokeVideoZoomBar() {
+      if (!this.videoZoomReady) return;
+      this.videoZoomBarVisible = true;
+      clearTimeout(this.videoZoomBarTimer);
+      this.videoZoomBarTimer = setTimeout(() => {
+        this.videoZoomBarVisible = false;
+      }, 2500);
     },
     teardownDoubleTapSeek() {
       if (typeof this.doubleTapSeekCleanup === 'function') {
@@ -3453,6 +3529,18 @@ export default {
 .video-player-container .plyr {
   background-color: #000;
   box-shadow: none;
+}
+
+.video-player-container .plyr__video-wrapper {
+  overflow: hidden;
+}
+
+.video-player-container .video-zoomed {
+  cursor: grab;
+}
+
+.video-player-container .video-zoomed:active {
+  cursor: grabbing;
 }
 
 .video-player-container .plyr .plyr__controls {

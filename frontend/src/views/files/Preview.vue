@@ -81,13 +81,16 @@
         </div>
       </div>
     </div>
+    <!-- Gallery strip: only over images, so it never covers the video controls -->
+    <Filmstrip v-if="showImage && !isDeleted" />
   </div>
 </template>
 <script>
 import { createAsyncComponent } from "@/utils/asyncComponent.js";
 import { resourcesApi, mediaApi } from "@/api";
 import { ensureViewToken, requestViewIdentity } from "@/api/viewToken.js";
-import { goToItem, removeTrailingSlash, removeLastDir } from "@/utils/url.js";
+import { goToItem, removeTrailingSlash, removeLastDir, joinPath } from "@/utils/url.js";
+import { imageCacheKey, isPreloadableImage, preloadImage } from "@/utils/mediaCache.js";
 import LoadingSpinner from "@/components/LoadingSpinner.vue";
 import { state, getters, mutations } from "@/store";
 import { isRawImageMimeType } from "@/utils/mimetype";
@@ -108,6 +111,7 @@ export default {
   components: {
     LoadingSpinner,
     ExtendedImage: createAsyncComponent(() => import('@/components/files/ExtendedImage.vue')),
+    Filmstrip: createAsyncComponent(() => import('@/components/files/Filmstrip.vue')),
     plyrViewer: createAsyncComponent(() => import('@/views/files/plyrViewer.vue')),
   },
   data() {
@@ -602,6 +606,26 @@ export default {
         currentItem: state.req,
         directoryPath: directoryPath
       });
+      this.preloadNeighbourImages(directoryPath);
+    },
+    /** Fetch the images around the current one into memory so swiping is instant. */
+    preloadNeighbourImages(directoryPath) {
+      if (!Array.isArray(this.listing) || !state.req?.name) return;
+      const files = mutations.sortNavigationItems(this.listing)
+        .filter((it) => it.type !== "directory");
+      const idx = files.findIndex((it) => it.name === state.req.name);
+      if (idx === -1) return;
+      // Next first (most likely direction), then previous, then one further each way.
+      for (const [offset, priority] of [[1, true], [-1, true], [2, false], [-2, false], [3, false]]) {
+        const it = files[idx + offset];
+        if (!it || !isPreloadableImage(it)) continue;
+        const item = {
+          ...it,
+          path: joinPath(directoryPath, it.name),
+          source: it.source || state.req.source,
+        };
+        preloadImage(imageCacheKey(item), mutations.getPrefetchUrl(item), { priority });
+      }
     },
 
     prefetchUrl(item) {

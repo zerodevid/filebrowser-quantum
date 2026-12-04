@@ -33,15 +33,43 @@
       class="image-ex-img"
       :style="{ display: (cachedThumbnailUrl && !fullImageLoaded) ? 'none' : 'block' }"
     ></canvas>
+
+    <ZoomBar
+      v-if="fullImageLoaded"
+      :scale="scale"
+      :min-scale="minScale"
+      :max-scale="maxScale"
+      :visible="zoomBarVisible || scale > 1"
+      :can-rotate="true"
+      :show-actual="true"
+      :can-fullscreen="fullscreenSupported"
+      :is-fullscreen="isFullscreen"
+      @zoom-in="zoomIn"
+      @zoom-out="zoomOut"
+      @reset="resetZoom"
+      @actual="zoomActual"
+      @rotate="rotate"
+      @fullscreen="toggleFullscreen"
+    />
   </div>
 </template>
 
 <script>
 import LoadingSpinner from "@/components/LoadingSpinner.vue";
+import ZoomBar from "@/components/files/ZoomBar.vue";
+import {
+  actualPixelsScale,
+  clampPan,
+  clampScale,
+  pointFromCenter,
+  wheelZoomFactor,
+  zoomAtPoint,
+} from "@/utils/panZoom.js";
 import { notify } from "@/notify";
 import { getters, mutations, state } from '@/store';
 import { globalVars } from "@/utils/constants";
 import { getBestCachedImage } from "@/utils/imageCache";
+import { getCachedImage, imageCacheKey, isPreloadableImage, preloadImage } from "@/utils/mediaCache.js";
 import { isRawImageMimeType } from "@/utils/mimetype";
 import { refreshViewToken, requestViewIdentity } from "@/api/viewToken.js";
 import throttle from "@/utils/throttle";
@@ -49,6 +77,7 @@ import throttle from "@/utils/throttle";
 export default {
   components: {
     LoadingSpinner,
+    ZoomBar,
   },
   props: {
     src: {
@@ -78,6 +107,12 @@ export default {
       },
       maxScale: 4,
       minScale: 1,
+      rotation: 0,
+      animateTransform: false,
+      zoomBarVisible: false,
+      zoomBarTimer: null,
+      isFullscreen: false,
+      lastPinchMid: null,
       isTiff: false,
       // Full-frame edge gestures (touch + mouse), zoom scale === 1 only
       edgeKind: null, // null | 'horizontal' | 'vertical-dismiss'
@@ -143,6 +178,9 @@ export default {
     navigationGestureAllowed() {
       return state.navigation.enabled && getters.currentPrompt() === null;
     },
+    fullscreenSupported() {
+      return typeof document !== "undefined" && !!document.fullscreenEnabled;
+    },
     hasImagePrevious() {
       return this.navigationGestureAllowed && state.navigation.previousLink !== '';
     },
@@ -195,6 +233,8 @@ export default {
     }
 
     window.addEventListener("resize", this.onResize);
+    document.addEventListener("keydown", this.onZoomKeydown);
+    document.addEventListener("fullscreenchange", this.onFullscreenChange);
 
     if (!this.isTiff) {
       // Use nextTick to ensure element exists
@@ -217,6 +257,9 @@ export default {
     mutations.setNavigationGestureHint({});
     window.removeEventListener("resize", this.onResize);
     document.removeEventListener("mouseup", this.onMouseUp);
+    document.removeEventListener("keydown", this.onZoomKeydown);
+    document.removeEventListener("fullscreenchange", this.onFullscreenChange);
+    clearTimeout(this.zoomBarTimer);
   },
   methods: {
     syncNavigationGestureHintToStore() {
@@ -271,10 +314,17 @@ export default {
       if (this.$refs.imgex && 'src' in this.$refs.imgex) {
         // Decode any HTML entities (Vue shouldn't encode props, but decode just in case)
         const cleanSrc = String(this.src).replace(/&amp;/g, '&');
-        this.$refs.imgex.src = cleanSrc;
+        // Preloaded by the previewer while viewing a neighbour: show instantly.
+        const cached = getCachedImage(imageCacheKey(state.req));
+        this.$refs.imgex.src = cached || cleanSrc;
       }
     },
     onLoad() {
+      // Keep the current image too, so coming back to it is instant. The browser
+      // already has it, so this is only a cheap revalidation (304).
+      if (state.req && isPreloadableImage(state.req) && this.src && !String(this.$refs.imgex?.src).startsWith('blob:')) {
+        preloadImage(imageCacheKey(state.req), String(this.src).replace(/&amp;/g, '&'));
+      }
       // Step 3: Real image loaded - hide thumbnail and show image
       this.imageLoaded = true;
       this.fullImageLoaded = true;
@@ -400,16 +450,142 @@ export default {
       if (!img) {
         return;
       }
-      const transition = this.gestureSnapBack
-        ? 'transform 0.22s cubic-bezier(0.32, 0.72, 0, 1)'
-        : 'none';
+      let transition = 'none';
+      if (this.gestureSnapBack) {
+        transition = 'transform 0.22s cubic-bezier(0.32, 0.72, 0, 1)';
+      } else if (this.animateTransform) {
+        transition = 'transform 0.18s ease-out';
+      }
       img.style.transition = transition;
+      const fit = this.rotationFit();
+      const rot = this.rotation ? ` rotate(${this.rotation}deg)` : '';
       if (this.scale === 1) {
-        img.style.transform = `translate3d(calc(-50% + ${this.dragOffsetX}px), calc(-50% + ${this.dragOffsetY}px), 0) scale(1)`;
+        img.style.transform = `translate3d(calc(-50% + ${this.dragOffsetX}px), calc(-50% + ${this.dragOffsetY}px), 0) scale(${fit})${rot}`;
       } else {
         const { x: rx, y: ry } = this.position.relative;
-        img.style.transform = `translate3d(calc(-50% + ${rx}px), calc(-50% + ${ry}px), 0) scale(${this.scale})`;
+        img.style.transform = `translate3d(calc(-50% + ${rx}px), calc(-50% + ${ry}px), 0) scale(${this.scale * fit})${rot}`;
       }
+    },
+    /** Extra scale so a 90/270 degree rotated image still fits the container. */
+    rotationFit() {
+      if (this.rotation % 180 === 0) return 1;
+      const img = this.$refs.imgex;
+      const c = this.$refs.container;
+      if (!img?.clientWidth || !c?.clientWidth) return 1;
+      return Math.min(1, c.clientWidth / img.clientHeight, c.clientHeight / img.clientWidth);
+    },
+    /** On-screen size of the image at scale 1, after rotation. */
+    contentSize() {
+      const img = this.$refs.imgex;
+      if (!img) return { w: 0, h: 0 };
+      const fit = this.rotationFit();
+      const w = img.clientWidth * fit;
+      const h = img.clientHeight * fit;
+      return this.rotation % 180 === 0 ? { w, h } : { w: h, h: w };
+    },
+    updateMaxScale() {
+      const img = this.$refs.imgex;
+      const natural = img?.naturalWidth || img?.width || 0;
+      const actual = actualPixelsScale(natural, img?.clientWidth);
+      // Allow at least 4x, and up to twice the native resolution (capped).
+      this.maxScale = Math.max(4, Math.min(20, actual * 2));
+    },
+    /** Apply a new view (scale + pan) anchored at a point relative to the container center. */
+    setView(newScale, px = 0, py = 0, animate = false) {
+      const scale = clampScale(newScale, this.minScale, this.maxScale);
+      const c = this.$refs.container;
+      let view = zoomAtPoint(
+        { scale: this.scale, x: this.position.relative.x, y: this.position.relative.y },
+        scale,
+        px,
+        py,
+      );
+      const { w, h } = this.contentSize();
+      view = clampPan(view, w, h, c?.clientWidth || 0, c?.clientHeight || 0);
+      this.scale = view.scale;
+      this.position.relative = { x: view.x, y: view.y };
+      if (this.scale === 1) {
+        this.resetEdgeGestureImmediate();
+      }
+      this.animateTransform = animate;
+      this.applyImgTransform();
+      this.animateTransform = false;
+    },
+    zoomIn() {
+      this.setView(this.scale * 1.5, 0, 0, true);
+    },
+    zoomOut() {
+      this.setView(this.scale / 1.5, 0, 0, true);
+    },
+    resetZoom() {
+      this.setView(1, 0, 0, true);
+    },
+    zoomActual() {
+      const img = this.$refs.imgex;
+      const target = actualPixelsScale(img?.naturalWidth, img?.clientWidth * this.rotationFit());
+      this.setView(Math.abs(this.scale - target) < 0.01 ? 1 : target, 0, 0, true);
+    },
+    rotate() {
+      this.rotation = (this.rotation + 90) % 360;
+      this.scale = 1;
+      this.position.relative = { x: 0, y: 0 };
+      this.animateTransform = true;
+      this.applyImgTransform();
+      this.animateTransform = false;
+    },
+    toggleFullscreen() {
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.();
+      } else {
+        // Fullscreen the whole previewer so it survives navigating to the next file.
+        const target = this.$refs.container?.closest("#previewer") || this.$refs.container;
+        target?.requestFullscreen?.();
+      }
+    },
+    onFullscreenChange() {
+      this.isFullscreen = !!document.fullscreenElement;
+      this.$nextTick(() => this.setView(this.scale));
+    },
+    pokeZoomBar() {
+      this.zoomBarVisible = true;
+      clearTimeout(this.zoomBarTimer);
+      this.zoomBarTimer = setTimeout(() => {
+        this.zoomBarVisible = false;
+      }, 2500);
+    },
+    onZoomKeydown(event) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const t = event.target;
+      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+      if (getters.currentPrompt() !== null) return;
+      switch (event.key) {
+        case "+":
+        case "=":
+          this.zoomIn();
+          break;
+        case "-":
+        case "_":
+          this.zoomOut();
+          break;
+        case "0":
+          this.resetZoom();
+          break;
+        case "1":
+          this.zoomActual();
+          break;
+        case "r":
+        case "R":
+          this.rotate();
+          break;
+        case "f":
+        case "F":
+          this.toggleFullscreen();
+          break;
+        default:
+          return;
+      }
+      this.pokeZoomBar();
+      event.preventDefault();
     },
     decideEdgeKind() {
       if (this.edgeKind) {
@@ -605,6 +781,8 @@ export default {
         return;
       }
       this.position.relative = { x: 0, y: 0 };
+      this.scale = 1;
+      this.updateMaxScale();
       this.position.center.x = Math.floor((container.clientWidth - img.clientWidth) / 2);
       this.position.center.y = Math.floor((container.clientHeight - img.clientHeight) / 2);
       this.resetEdgeGestureImmediate();
@@ -637,6 +815,7 @@ export default {
       event.preventDefault();
     },
     mouseMove(event) {
+      this.pokeZoomBar();
       if (event.button !== 0) return;
       if (this.scale > 1 && this.inDrag) {
         if (event.movementX !== 0 || event.movementY !== 0) {
@@ -665,6 +844,7 @@ export default {
       this.lastX = null;
       this.lastY = null;
       this.lastTouchDistance = null;
+      this.lastPinchMid = null;
       if (event.targetTouches.length >= 2) {
         this.pinchActive = true;
         this.resetEdgeGestureImmediate();
@@ -713,19 +893,14 @@ export default {
       }
     },
     zoomAuto(event) {
-      switch (this.scale) {
-        case 1:
-          this.scale = 2;
-          break;
-        case 2:
-          this.scale = 4;
-          break;
-        default:
-          this.scale = 1;
-          this.setCenter();
-          break;
+      const pt = event.touches?.[0] || event.changedTouches?.[0] || event;
+      const c = this.$refs.container;
+      if (this.scale === 1 && c && pt?.clientX !== undefined) {
+        const p = pointFromCenter(c, pt.clientX, pt.clientY);
+        this.setView(Math.min(2.5, this.maxScale), p.x, p.y, true);
+      } else {
+        this.setView(1, 0, 0, true);
       }
-      this.setZoom();
       event.preventDefault();
     },
     touchMove(event) {
@@ -743,19 +918,24 @@ export default {
 
         const p1 = event.targetTouches[0];
         const p2 = event.targetTouches[1];
-        const touchDistance = Math.sqrt((p2.pageX - p1.pageX) ** 2 + (p2.pageY - p1.pageY) ** 2);
+        const touchDistance = Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY);
+        const mid = pointFromCenter(
+          this.$refs.container,
+          (p1.clientX + p2.clientX) / 2,
+          (p1.clientY + p2.clientY) / 2,
+        );
 
-        if (!this.lastTouchDistance) {
+        if (!this.lastTouchDistance || !this.lastPinchMid) {
           this.lastTouchDistance = touchDistance;
+          this.lastPinchMid = mid;
           return;
         }
-        let newScale = this.scale + (touchDistance - this.lastTouchDistance) / (this.$refs.imgex.width / 5);
-        newScale = Math.max(this.minScale, Math.min(this.maxScale, newScale));
-        if (newScale !== this.scale) {
-          this.scale = newScale;
-        }
+        // Pan with the fingers' midpoint, then zoom around it.
+        this.position.relative.x += mid.x - this.lastPinchMid.x;
+        this.position.relative.y += mid.y - this.lastPinchMid.y;
+        this.setView(this.scale * (touchDistance / this.lastTouchDistance), mid.x, mid.y);
         this.lastTouchDistance = touchDistance;
-        this.setZoom();
+        this.lastPinchMid = mid;
         return;
       }
       if (event.targetTouches.length === 1 && this.scale === 1 && !this.pinchActive) {
@@ -789,20 +969,16 @@ export default {
     doMove(x, y) {
       this.position.relative.x += x;
       this.position.relative.y += y;
-      this.applyImgTransform();
+      this.setView(this.scale);
     },
     wheelMove(event) {
-      event.preventDefault()
-      this.scale += -Math.sign(event.deltaY) * this.zoomStep;
-      this.setZoom();
+      event.preventDefault();
+      this.pokeZoomBar();
+      const p = pointFromCenter(this.$refs.container, event.clientX, event.clientY);
+      this.setView(this.scale * wheelZoomFactor(event), p.x, p.y);
     },
     setZoom() {
-      this.scale = Math.max(this.minScale, Math.min(this.maxScale, this.scale));
-      if (this.scale === 1) {
-        this.position.relative = { x: 0, y: 0 };
-        this.resetEdgeGestureImmediate();
-      }
-      this.applyImgTransform();
+      this.setView(this.scale);
     },
     pxStringToNumber(style) {
       return +style.replace("px", "");
@@ -868,6 +1044,7 @@ export default {
       }
 
       this.scale = 1;
+      this.rotation = 0;
       this.position.relative = { x: 0, y: 0 };
       this.resetEdgeGestureImmediate();
       this.applyImgTransform();

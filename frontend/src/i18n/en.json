@@ -1212,5 +1212,15 @@
   },
   "pwa": {
     "install": "Install app"
+  },
+  "gallery": {
+    "zoomControls": "Zoom controls",
+    "zoomIn": "Zoom in (+)",
+    "zoomOut": "Zoom out (-)",
+    "resetZoom": "Reset zoom",
+    "actualSize": "Actual size (1)",
+    "rotate": "Rotate (R)",
+    "fullscreen": "Fullscreen (F)",
+    "filmstrip": "Files in this folder"
   }
 }
